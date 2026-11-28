@@ -1,12 +1,9 @@
 """
-Search spaces, datasets, pipelines and the rule list for each model.
+Datasets, search spaces, the pipeline builder and the rules for each model.
 
 One pipeline template is used for every model:
 
     Scaler -> (optional) Reducer -> SelectKBest -> Classifier
-
-Which pieces are compatible depends on the choices made in OTHER pieces -
-that is exactly the situation the project is about.
 """
 from dataclasses import dataclass
 from typing import Any, Dict, List
@@ -28,7 +25,7 @@ from .constraints import CompatibilitySchema, Constraint
 
 MODEL_LABELS = {
     "logreg": "Logistic Regression",
-    "svm": "SVM (SVC)",
+    "svm": "SVM",
     "rf": "Random Forest",
     "knn": "k-Nearest Neighbours",
     "mnb": "Multinomial Naive Bayes",
@@ -36,22 +33,17 @@ MODEL_LABELS = {
 DATASETS = ["breast_cancer", "wine", "digits"]
 
 
-# --------------------------------------------------------------------------
-# Data
-# --------------------------------------------------------------------------
 @dataclass
 class DataBundle:
     name: str
     class_names: List[str]
     n_features: int
     n_classes: int
-    # inner split used INSIDE the search (fit / validation)
-    X_fit: np.ndarray
+    X_fit: np.ndarray      # inner split used INSIDE the search
     y_fit: np.ndarray
     X_val: np.ndarray
     y_val: np.ndarray
-    # outer split used for the final, honest test of the best config
-    X_train: np.ndarray
+    X_train: np.ndarray    # outer split: refit the best config, test once
     y_train: np.ndarray
     X_test: np.ndarray
     y_test: np.ndarray
@@ -67,19 +59,15 @@ def load_data(name: str, seed: int = 42) -> DataBundle:
     X, y = d.data, d.target
     X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.25, stratify=y, random_state=seed)
     X_f, X_v, y_f, y_v = train_test_split(X_tr, y_tr, test_size=0.2, stratify=y_tr, random_state=seed)
-    return DataBundle(
-        name=name, class_names=[str(c) for c in d.target_names], n_features=X.shape[1],
-        n_classes=len(np.unique(y)), X_fit=X_f, y_fit=y_f, X_val=X_v, y_val=y_v,
-        X_train=X_tr, y_train=y_tr, X_test=X_te, y_test=y_te,
-    )
+    return DataBundle(name, [str(c) for c in d.target_names], X.shape[1], len(np.unique(y)),
+                      X_f, y_f, X_v, y_v, X_tr, y_tr, X_te, y_te)
 
 
 # --------------------------------------------------------------------------
-# Search space (ONE definition used by Optuna, by the app widgets and by the
-# validator, so they can never drift apart)
+# ONE search-space definition, used by Optuna and by the validator
 # --------------------------------------------------------------------------
-def search_space(model: str, ds: "DataBundle") -> Dict[str, tuple]:
-    """Ranges grow a little past the real limits of the dataset, so some (not most) configs are invalid."""
+def search_space(model: str, ds: DataBundle) -> Dict[str, tuple]:
+    """Ranges run a little past each dataset's real limits, so some configs are invalid."""
     over = ds.n_features + 8
     sp: Dict[str, tuple] = {
         "scaler": ("cat", ["standard", "minmax"]),
@@ -120,27 +108,21 @@ def search_space(model: str, ds: "DataBundle") -> Dict[str, tuple]:
     return sp
 
 
-def suggest(trial, model: str, ds: "DataBundle") -> Dict[str, Any]:
-    """Sample EVERY parameter independently - this is the 'plain Optuna' premise."""
+def suggest(trial, model: str, ds: DataBundle) -> Dict[str, Any]:
+    """Sample EVERY parameter independently - the 'plain Optuna' premise."""
     cfg: Dict[str, Any] = {}
     for name, spec in search_space(model, ds).items():
-        kind = spec[0]
-        if kind == "cat":
+        if spec[0] == "cat":
             cfg[name] = trial.suggest_categorical(name, spec[1])
-        elif kind == "int":
+        elif spec[0] == "int":
             cfg[name] = trial.suggest_int(name, spec[1], spec[2])
         else:
             cfg[name] = trial.suggest_float(name, spec[1], spec[2], log=spec[3])
     return cfg
 
 
-# --------------------------------------------------------------------------
-# Building the real scikit-learn pipeline
-# --------------------------------------------------------------------------
 def build_estimator(cfg: Dict[str, Any], model: str) -> Pipeline:
-    steps = []
-    # clip=True keeps validation data inside [0, 1] so NMF/NB never see tiny negatives
-    steps.append(("scaler", StandardScaler() if cfg["scaler"] == "standard" else MinMaxScaler(clip=True)))
+    steps = [("scaler", StandardScaler() if cfg["scaler"] == "standard" else MinMaxScaler(clip=True))]
     if cfg["reducer"] == "pca":
         steps.append(("reducer", PCA(n_components=cfg["reducer_n"], random_state=0)))
     elif cfg["reducer"] == "nmf":
@@ -156,9 +138,8 @@ def build_estimator(cfg: Dict[str, Any], model: str) -> Pipeline:
     elif model == "svm":
         clf = SVC(C=cfg["svm_C"], kernel=cfg["svm_kernel"], gamma=cfg["svm_gamma"], degree=cfg["svm_degree"])
     elif model == "rf":
-        clf = RandomForestClassifier(
-            n_estimators=cfg["rf_n_estimators"], max_depth=cfg["rf_max_depth"],
-            max_features=cfg["rf_max_features"], random_state=0, n_jobs=1)
+        clf = RandomForestClassifier(n_estimators=cfg["rf_n_estimators"], max_depth=cfg["rf_max_depth"],
+                                     max_features=cfg["rf_max_features"], random_state=0, n_jobs=1)
     elif model == "knn":
         clf = KNeighborsClassifier(n_neighbors=cfg["knn_n_neighbors"], weights=cfg["knn_weights"], p=cfg["knn_p"])
     elif model == "mnb":
@@ -173,10 +154,8 @@ def build_estimator(cfg: Dict[str, Any], model: str) -> Pipeline:
 # The rules
 # --------------------------------------------------------------------------
 _PENALTIES_BY_SOLVER = {
-    "lbfgs": {"l2", "none"},
-    "newton-cg": {"l2", "none"},
-    "liblinear": {"l1", "l2"},
-    "saga": {"l1", "l2", "elasticnet", "none"},
+    "lbfgs": {"l2", "none"}, "newton-cg": {"l2", "none"},
+    "liblinear": {"l1", "l2"}, "saga": {"l1", "l2", "elasticnet", "none"},
 }
 
 
@@ -187,48 +166,32 @@ def out_dim(cfg, n_features: int) -> int:
 def make_schema(model: str, ds: DataBundle) -> CompatibilitySchema:
     nf, nfit, ncls = ds.n_features, ds.n_fit, ds.n_classes
     rules: List[Constraint] = [
-        Constraint(
-            "nmf_needs_nonnegative_input",
-            "NMF needs non-negative input, but StandardScaler produces negative values. Use MinMax scaling with NMF.",
-            lambda c: c["reducer"] != "nmf" or c["scaler"] == "minmax",
-            kind="cross-step", failure_mode="error"),
-        Constraint(
-            "reducer_n_within_data",
-            f"PCA/NMF cannot keep more components than min(samples, features) = min({nfit}, {nf}) = {min(nfit, nf)}.",
-            lambda c: c["reducer"] == "none" or c["reducer_n"] <= min(nfit, nf),
-            kind="ceiling", failure_mode="error"),
-        Constraint(
-            "k_within_output_dim",
-            "SelectKBest k must not exceed the number of features reaching it "
-            "(all features if no reducer, otherwise the reducer's n_components). sklearn only warns and clips.",
-            lambda c: c["k"] <= out_dim(c, nf),
-            kind="cross-step", failure_mode="silent"),
+        Constraint("nmf_needs_nonnegative_input",
+                   "NMF needs non-negative input, but StandardScaler produces negative values.",
+                   lambda c: c["reducer"] != "nmf" or c["scaler"] == "minmax", "cross-step", "error"),
+        Constraint("reducer_n_within_data",
+                   f"PCA / NMF cannot keep more components than min(samples, features) = {min(nfit, nf)}.",
+                   lambda c: c["reducer"] == "none" or c["reducer_n"] <= min(nfit, nf), "ceiling", "error"),
+        Constraint("k_within_output_dim",
+                   "SelectKBest k must not exceed the number of features reaching it; sklearn only warns and clips.",
+                   lambda c: c["k"] <= out_dim(c, nf), "cross-step", "silent"),
     ]
     if model == "logreg":
         rules += [
-            Constraint(
-                "lr_solver_supports_penalty",
-                "The chosen solver must support the chosen penalty (lbfgs/newton-cg: l2 or none; "
-                "liblinear: l1 or l2; saga: all).",
-                lambda c: c["lr_penalty"] in _PENALTIES_BY_SOLVER[c["lr_solver"]],
-                kind="categorical", failure_mode="error"),
-            Constraint(
-                "lr_liblinear_needs_two_classes",
-                f"The liblinear solver does not support multiclass problems (this dataset has {ncls} classes).",
-                lambda c: c["lr_solver"] != "liblinear" or ncls == 2,
-                kind="ceiling", failure_mode="error"),
+            Constraint("lr_solver_supports_penalty",
+                       "The solver must support the penalty (lbfgs / newton-cg: l2 or none; liblinear: l1 or l2).",
+                       lambda c: c["lr_penalty"] in _PENALTIES_BY_SOLVER[c["lr_solver"]], "categorical", "error"),
+            Constraint("lr_liblinear_needs_two_classes",
+                       f"The liblinear solver does not support multiclass data ({ncls} classes here).",
+                       lambda c: c["lr_solver"] != "liblinear" or ncls == 2, "ceiling", "error"),
         ]
     elif model == "knn":
-        rules.append(Constraint(
-            "knn_neighbors_within_fit_size",
-            f"n_neighbors cannot exceed the number of training samples ({nfit}).",
-            lambda c: c["knn_n_neighbors"] <= nfit,
-            kind="ceiling", failure_mode="error"))
+        rules.append(Constraint("knn_neighbors_within_fit_size",
+                                f"n_neighbors cannot exceed the number of training samples ({nfit}).",
+                                lambda c: c["knn_n_neighbors"] <= nfit, "ceiling", "error"))
     elif model == "mnb":
-        rules.append(Constraint(
-            "mnb_needs_nonnegative_input",
-            "MultinomialNB needs non-negative features: only MinMax scaling with no reducer, or with NMF, keeps them >= 0 "
-            "(StandardScaler and PCA both create negatives).",
-            lambda c: c["scaler"] == "minmax" and c["reducer"] in ("none", "nmf"),
-            kind="cross-step", failure_mode="error"))
+        rules.append(Constraint("mnb_needs_nonnegative_input",
+                                "MultinomialNB needs features >= 0: only MinMax scaling with no reducer or with NMF keeps them so.",
+                                lambda c: c["scaler"] == "minmax" and c["reducer"] in ("none", "nmf"),
+                                "cross-step", "error"))
     return CompatibilitySchema(f"{MODEL_LABELS[model]} on {ds.name}", rules)

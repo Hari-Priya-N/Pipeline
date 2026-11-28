@@ -1,11 +1,10 @@
 """
 Running studies, the real-fit 'oracle', and schema validation.
 
-Three kinds of study (the "arms" of the experiment):
-  baseline     plain independent sampling - every sampled config is really
-               fitted; invalid ones crash and Optuna marks the trial FAIL
-  catch_prune  the ad-hoc workaround: still fit everything, but catch the error
-               afterwards and raise TrialPruned (compute is already spent)
+Three arms of the experiment:
+  baseline     plain independent sampling; invalid configs crash -> trial FAIL
+  catch_prune  the hand-made workaround: still fit, catch the error afterwards,
+               raise TrialPruned (compute is already spent)
   constrained  the schema is checked FIRST; invalid configs raise TrialPruned
                before any model is built
 """
@@ -17,7 +16,6 @@ from typing import Any, Callable, Dict, List, Optional
 import numpy as np
 import optuna
 import pandas as pd
-from optuna.trial import TrialState
 from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
 
 from .constraints import CompatibilitySchema
@@ -29,16 +27,12 @@ MODES = ("baseline", "catch_prune", "constrained")
 
 
 class InvalidConfig(Exception):
-    """Raised when scikit-learn silently clipped a value (e.g. k > n_features)."""
+    """scikit-learn silently clipped a value (e.g. k > n_features)."""
 
 
-# --------------------------------------------------------------------------
-# Fitting and the oracle
-# --------------------------------------------------------------------------
-def fit_eval(cfg: Dict[str, Any], model: str, X_fit, y_fit, X_ev, y_ev):
-    """Really build, fit and score the pipeline. Raises on any hard error, and
-    ALSO raises InvalidConfig if scikit-learn only warned that k was clipped
-    (the search would otherwise think it tested a k it did not)."""
+def fit_eval(cfg, model, X_fit, y_fit, X_ev, y_ev):
+    """Really build, fit and score. Raises on a hard error, and ALSO raises InvalidConfig
+    if scikit-learn only warned that k was clipped."""
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         est = build_estimator(cfg, model)
@@ -50,18 +44,15 @@ def fit_eval(cfg: Dict[str, Any], model: str, X_fit, y_fit, X_ev, y_ev):
     return accuracy_score(y_ev, pred), est
 
 
-def oracle(cfg: Dict[str, Any], model: str, ds: DataBundle):
+def oracle(cfg, model, ds: DataBundle):
     """Ground truth: does this config really work? Never looks at the schema."""
     try:
         fit_eval(cfg, model, ds.X_fit, ds.y_fit, ds.X_val, ds.y_val)
         return True, ""
-    except Exception as e:  # noqa: BLE001 - any failure means 'invalid'
+    except Exception as e:  # noqa: BLE001
         return False, f"{type(e).__name__}: {str(e)[:140]}"
 
 
-# --------------------------------------------------------------------------
-# Studies
-# --------------------------------------------------------------------------
 @dataclass
 class RunResult:
     model: str
@@ -77,7 +68,7 @@ class RunResult:
     log_lines: List[str] = field(default_factory=list)
 
 
-def _fmt_ms(sec: float) -> str:
+def _ms(sec: float) -> str:
     return f"{sec * 1000:8.1f} ms"
 
 
@@ -120,15 +111,15 @@ def run_study(ds: DataBundle, model: str, mode: str, n_trials: int, seed: int,
                "elapsed_s": elapsed, "violated": ", ".join(t.user_attrs.get("violated", [])),
                "error": t.user_attrs.get("error", ""), **t.params}
         rows.append(row)
+        tag = f"[{mode[:4]} t{t.number:03d}]"
         if state == "COMPLETE":
-            log(f"[{mode[:4]} t{t.number:03d}] OK      val_acc={t.value:.4f} {_fmt_ms(dur)}")
+            log(f"{tag} OK      val_acc={t.value:.4f} {_ms(dur)}")
         elif state == "PRUNED" and row["error"]:
-            log(f"[{mode[:4]} t{t.number:03d}] CAUGHT  {row['error']} (fit already paid) {_fmt_ms(dur)}")
+            log(f"{tag} CAUGHT  {row['error']} (fit already paid) {_ms(dur)}")
         elif state == "PRUNED":
-            log(f"[{mode[:4]} t{t.number:03d}] PRUNED  {row['violated']}  (no model fitted) {_fmt_ms(dur)}")
+            log(f"{tag} PRUNED  {row['violated']}  (no model fitted) {_ms(dur)}")
         else:
-            tag = "SCHEMA GAP!" if mode == "constrained" else "FAILED"
-            log(f"[{mode[:4]} t{t.number:03d}] {tag:7s} {row['error']} {_fmt_ms(dur)}")
+            log(f"{tag} {'SCHEMA GAP!' if mode == 'constrained' else 'FAILED':7s} {row['error']} {_ms(dur)}")
 
     study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=seed))
     log(f"--- {model} | {mode} | seed={seed} | {n_trials} trials | {len(schema)} rules ---")
@@ -150,12 +141,12 @@ def run_study(ds: DataBundle, model: str, mode: str, n_trials: int, seed: int,
 
     n_fail = int((df.state == "FAIL").sum())
     n_pruned = int((df.state == "PRUNED").sum())
-    invalid_time = float(df[df.state.isin(["FAIL", "PRUNED"])].duration_s.sum())
     summary = {
         "model": model, "mode": mode, "seed": seed, "trials": len(df),
         "valid_trials": int(len(complete)), "failed": n_fail, "pruned": n_pruned,
         "invalid_pct": 100.0 * (n_fail + n_pruned) / max(len(df), 1),
-        "time_on_invalid_s": invalid_time, "total_s": total,
+        "time_on_invalid_s": float(df[df.state.isin(["FAIL", "PRUNED"])].duration_s.sum()),
+        "total_s": total,
         "best_val_acc": float(complete.value.max()) if len(complete) else np.nan,
         "test_acc": float(test_acc),
         "unexpected_failures": n_fail if mode == "constrained" else 0,
@@ -165,11 +156,7 @@ def run_study(ds: DataBundle, model: str, mode: str, n_trials: int, seed: int,
     return RunResult(model, mode, seed, ds.name, df, summary, best_cfg, cm, ds.class_names, report, log_lines)
 
 
-# --------------------------------------------------------------------------
-# Convergence curves and time-to-target
-# --------------------------------------------------------------------------
 def best_so_far(df: pd.DataFrame):
-    """Return (best-so-far per trial index, elapsed time per trial)."""
     vals = df.value.where(df.state == "COMPLETE")
     return vals.cummax().to_numpy(), df.elapsed_s.to_numpy()
 
@@ -183,18 +170,23 @@ def curve_on_time_grid(df: pd.DataFrame, grid: np.ndarray) -> np.ndarray:
     return out
 
 
+def scored_on_time_grid(df: pd.DataFrame, grid: np.ndarray) -> np.ndarray:
+    """How many trials had produced a score by each moment."""
+    n = (df.state == "COMPLETE").cumsum().to_numpy()
+    idx = np.searchsorted(df.elapsed_s.to_numpy(), grid, side="right") - 1
+    return np.where(idx >= 0, n[np.clip(idx, 0, None)], 0).astype(float)
+
+
 def time_to_reach(df: pd.DataFrame, target: float) -> float:
     best, elapsed = best_so_far(df)
     hit = np.where(best >= target - 1e-12)[0]
     return float(elapsed[hit[0]]) if len(hit) else float("nan")
 
 
-# --------------------------------------------------------------------------
-# Validation: schema verdict vs real-fit verdict
-# --------------------------------------------------------------------------
 def validate_schema(ds: DataBundle, model: str, n: int, seed: int,
                     schema: Optional[CompatibilitySchema] = None,
                     on_progress: Optional[Callable[[int, int], None]] = None) -> pd.DataFrame:
+    """Compare the schema's verdict with the real-fit verdict on random configs."""
     schema = schema or make_schema(model, ds)
     study = optuna.create_study(sampler=optuna.samplers.RandomSampler(seed=seed))
     rows = []
@@ -220,12 +212,8 @@ def validate_schema(ds: DataBundle, model: str, n: int, seed: int,
 
 
 def validity_counts(v: pd.DataFrame) -> Dict[str, int]:
-    """Treat 'invalid' as the positive class (the thing the schema must catch)."""
-    blocked = ~v.schema_allows
-    fails = ~v.really_works
-    return {
-        "TP": int((blocked & fails).sum()),    # blocked, really invalid
-        "TN": int((~blocked & ~fails).sum()),  # allowed, really valid
-        "FP": int((blocked & ~fails).sum()),   # OVER-BLOCK: valid config lost
-        "FN": int((~blocked & fails).sum()),   # UNDER-BLOCK: bad config leaked
-    }
+    """'invalid' is the positive class: what the schema must catch."""
+    blocked, fails = ~v.schema_allows, ~v.really_works
+    return {"TP": int((blocked & fails).sum()), "TN": int((~blocked & ~fails).sum()),
+            "FP": int((blocked & ~fails).sum()),   # OVER-BLOCK: a valid config lost
+            "FN": int((~blocked & fails).sum())}   # UNDER-BLOCK: a bad config leaked

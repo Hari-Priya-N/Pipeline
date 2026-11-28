@@ -7,8 +7,6 @@ the rules and never needs to know which pipeline it is looking at.
 
 predicate(config) -> True  means the config is ALLOWED under this rule
 predicate(config) -> False means the config VIOLATES the rule
-
-No Optuna in this file on purpose: the schema can be unit-tested alone.
 """
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Tuple
@@ -19,15 +17,8 @@ class Constraint:
     name: str
     description: str
     predicate: Callable[[Dict[str, Any]], bool]
-    # Teaching metadata (does not affect checking):
-    #   cross-step   - two different pipeline steps must agree
-    #   categorical  - a lookup of banned combinations
-    #   ceiling      - a value must stay under a limit computed from the data
-    kind: str = "cross-step"
-    # What happens in scikit-learn if the rule is broken and nobody checks:
-    #   "error"  - an exception is raised (after paying for some work)
-    #   "silent" - scikit-learn clips/ignores the value with only a warning
-    failure_mode: str = "error"
+    kind: str = "cross-step"          # cross-step | categorical | ceiling
+    failure_mode: str = "error"       # error = sklearn crashes, silent = sklearn only warns
 
 
 class CompatibilitySchema:
@@ -44,21 +35,9 @@ class CompatibilitySchema:
         return [c.description for c in self.constraints if not c.predicate(config)]
 
     def with_rule_replaced(self, name: str, predicate, note: str = "") -> "CompatibilitySchema":
-        """Copy of this schema with one rule's predicate swapped (used for the
-        'inject a buggy rule' self-test in the app)."""
-        new = []
-        for c in self.constraints:
-            if c.name == name:
-                c = replace(c, predicate=predicate, description=c.description + note)
-            new.append(c)
+        new = [replace(c, predicate=predicate, description=c.description + note) if c.name == name else c
+               for c in self.constraints]
         return CompatibilitySchema(self.pipeline_name, new)
-
-    def table(self) -> List[Dict[str, str]]:
-        return [
-            {"rule": c.name, "kind": c.kind, "if broken, sklearn...": c.failure_mode,
-             "meaning": c.description}
-            for c in self.constraints
-        ]
 
     def __len__(self):
         return len(self.constraints)
